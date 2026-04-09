@@ -21,10 +21,29 @@ typedef enum
     AS608_SEARCH_COMM_FAIL
 } AS608SearchStatus;
 
+typedef enum
+{
+    AS608_CAPTURE_OK = 0,
+    AS608_CAPTURE_NO_FINGER,
+    AS608_CAPTURE_IMAGE_FAIL,
+    AS608_CAPTURE_FEATURE_FAIL,
+    AS608_CAPTURE_COMM_FAIL
+} AS608CaptureStatus;
+
+typedef enum
+{
+    AS608_MODEL_OK = 0,
+    AS608_MODEL_MISMATCH,
+    AS608_MODEL_STORE_FAIL,
+    AS608_MODEL_COMM_FAIL
+} AS608ModelStatus;
+
 void AS608_Init(void);
 void AS608_RxCpltCallback(UART_HandleTypeDef *huart);
 bool AS608_SearchOnce(AS608MatchResult *result);
 AS608SearchStatus AS608_SearchDetailed(AS608MatchResult *result);
+AS608CaptureStatus AS608_CaptureFingerprint(uint8_t buffer_id);
+AS608ModelStatus AS608_CreateModelAndStore(uint16_t page_id);
 bool AS608_IsReady(void);
 uint16_t AS608_GetValidTemplateCount(void);
 

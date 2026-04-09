@@ -18,6 +18,7 @@
 #define FINGER_SCORE_THRESHOLD 80U
 #define FINGER_STATUS_HOLD_MS 1500UL
 #define FINGER_TOUCH_ACTIVE_LEVEL GPIO_PIN_SET
+#define ENROLL_TIMEOUT_MS 10000UL
 
 typedef enum
 {
@@ -36,6 +37,7 @@ static uint32_t g_last_rfid_ok_tick;
 static uint32_t g_last_finger_status_tick;
 static uint8_t g_last_rfid_uid[4];
 static bool g_finger_present;
+static bool g_enroll_mode;
 static char g_password_input[PASSWORD_MAX_LEN + 1U];
 static uint8_t g_password_len;
 static char g_status_line1[21] = "System booting";
@@ -142,6 +144,31 @@ static bool SmartLock_IsFingerPresent(void)
     return HAL_GPIO_ReadPin(AS608_TOUCH_GPIO_Port, AS608_TOUCH_Pin) == FINGER_TOUCH_ACTIVE_LEVEL;
 }
 
+static void SmartLock_EnterEnrollMode(void);
+static void SmartLock_HandlePasswordKey(uint8_t key);
+
+static bool SmartLock_WaitFingerState(bool present, uint32_t timeout_ms)
+{
+    uint32_t start = g_ms_tick;
+
+    while ((g_ms_tick - start) < timeout_ms)
+    {
+        if (SmartLock_IsFingerPresent() == present)
+        {
+            return true;
+        }
+        HAL_Delay(20);
+    }
+
+    return false;
+}
+
+static void SmartLock_ShowEnrollStatus(const char *line1, const char *line2)
+{
+    SmartLock_SetStatus(line1, line2);
+    SmartLock_RefreshDisplay();
+}
+
 static void SmartLock_HandlePasswordKey(uint8_t key)
 {
     if ((key >= 1U) && (key <= 9U))
@@ -180,6 +207,11 @@ static void SmartLock_HandlePasswordKey(uint8_t key)
     if (key == 12U)
     {
         g_last_key_tick = g_ms_tick;
+        if ((g_lock_state == UNLOCKED_STATE) && (g_password_len == 0U))
+        {
+            SmartLock_EnterEnrollMode();
+            return;
+        }
         if (strcmp(g_password_input, g_open_password) == 0)
         {
             SmartLock_Unlock("By password");
@@ -192,6 +224,94 @@ static void SmartLock_HandlePasswordKey(uint8_t key)
         g_password_len = 0U;
         g_password_input[0] = '\0';
     }
+}
+
+static void SmartLock_EnterEnrollMode(void)
+{
+    uint16_t page_id;
+    AS608CaptureStatus capture_status;
+    AS608ModelStatus model_status;
+    char line2[21];
+
+    if (g_enroll_mode)
+    {
+        return;
+    }
+
+    g_enroll_mode = true;
+    g_unlock_deadline = g_ms_tick + 30000UL;
+    page_id = AS608_GetValidTemplateCount();
+
+    snprintf(line2, sizeof(line2), "ID:%u", page_id);
+    SmartLock_ShowEnrollStatus("Enroll finger", line2);
+
+    if (!SmartLock_WaitFingerState(true, ENROLL_TIMEOUT_MS))
+    {
+        SmartLock_ShowEnrollStatus("Enroll timeout", "No finger");
+        g_enroll_mode = false;
+        return;
+    }
+
+    SmartLock_ShowEnrollStatus("Reading step 1", "Keep finger");
+    HAL_Delay(200);
+    capture_status = AS608_CaptureFingerprint(0x01U);
+    if (capture_status != AS608_CAPTURE_OK)
+    {
+        SmartLock_ShowEnrollStatus("Enroll failed",
+                                   capture_status == AS608_CAPTURE_IMAGE_FAIL ? "Image quality low" :
+                                   capture_status == AS608_CAPTURE_FEATURE_FAIL ? "Feature fail" :
+                                   capture_status == AS608_CAPTURE_NO_FINGER ? "No finger" : "Sensor comm fail");
+        g_enroll_mode = false;
+        return;
+    }
+
+    SmartLock_ShowEnrollStatus("Remove finger", "Step 1 saved");
+    if (!SmartLock_WaitFingerState(false, ENROLL_TIMEOUT_MS))
+    {
+        SmartLock_ShowEnrollStatus("Enroll failed", "Release timeout");
+        g_enroll_mode = false;
+        return;
+    }
+
+    SmartLock_ShowEnrollStatus("Place same finger", "Step 2");
+    if (!SmartLock_WaitFingerState(true, ENROLL_TIMEOUT_MS))
+    {
+        SmartLock_ShowEnrollStatus("Enroll timeout", "No second touch");
+        g_enroll_mode = false;
+        return;
+    }
+
+    SmartLock_ShowEnrollStatus("Reading step 2", "Keep finger");
+    HAL_Delay(200);
+    capture_status = AS608_CaptureFingerprint(0x02U);
+    if (capture_status != AS608_CAPTURE_OK)
+    {
+        SmartLock_ShowEnrollStatus("Enroll failed",
+                                   capture_status == AS608_CAPTURE_IMAGE_FAIL ? "Image quality low" :
+                                   capture_status == AS608_CAPTURE_FEATURE_FAIL ? "Feature fail" :
+                                   capture_status == AS608_CAPTURE_NO_FINGER ? "No finger" : "Sensor comm fail");
+        g_enroll_mode = false;
+        return;
+    }
+
+    model_status = AS608_CreateModelAndStore(page_id);
+    if (model_status == AS608_MODEL_OK)
+    {
+        snprintf(line2, sizeof(line2), "Saved ID:%u", page_id);
+        SmartLock_Beep(200UL);
+        SmartLock_ShowEnrollStatus("Enroll success", line2);
+    }
+    else
+    {
+        SmartLock_ShowEnrollStatus("Enroll failed",
+                                   model_status == AS608_MODEL_MISMATCH ? "Finger mismatch" :
+                                   model_status == AS608_MODEL_STORE_FAIL ? "Store failed" : "Sensor comm fail");
+    }
+
+    HAL_Delay(1200);
+    SmartLock_SetStatus("Door unlocked", "Enroll complete");
+    g_finger_present = SmartLock_IsFingerPresent();
+    g_enroll_mode = false;
 }
 
 static void SmartLock_HandleKeys(void)
@@ -250,6 +370,11 @@ static void SmartLock_PollFingerprint(void)
     g_next_finger_poll = g_ms_tick + FINGER_POLL_MS;
 
     if (!AS608_IsReady())
+    {
+        return;
+    }
+
+    if (g_enroll_mode)
     {
         return;
     }
