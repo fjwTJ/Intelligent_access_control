@@ -21,4 +21,7 @@
 #include "interrupt.h"
 #include "oled_use.h"
 #include "key.h"
+#include "rc522.h"
+#include "as608.h"
+#include "smart_lock.h"
 #endif

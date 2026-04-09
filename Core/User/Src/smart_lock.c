@@ -1,0 +1,364 @@
+#include "smart_lock.h"
+
+#include "as608.h"
+#include "key.h"
+#include "oled.h"
+#include "oled_use.h"
+#include "rc522.h"
+
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+#define PASSWORD_MAX_LEN 6U
+#define UNLOCK_HOLD_MS 5000UL
+#define BEEP_SHORT_MS 80UL
+#define RFID_POLL_MS 200UL
+#define FINGER_POLL_MS 700UL
+#define FINGER_SCORE_THRESHOLD 80U
+#define FINGER_STATUS_HOLD_MS 1500UL
+#define FINGER_TOUCH_ACTIVE_LEVEL GPIO_PIN_SET
+
+typedef enum
+{
+    LOCKED_STATE = 0,
+    UNLOCKED_STATE
+} LockState;
+
+static LockState g_lock_state = LOCKED_STATE;
+static volatile uint32_t g_ms_tick;
+static uint32_t g_unlock_deadline;
+static uint32_t g_beep_deadline;
+static uint32_t g_next_rfid_poll;
+static uint32_t g_next_finger_poll;
+static uint32_t g_last_key_tick;
+static uint32_t g_last_rfid_ok_tick;
+static uint32_t g_last_finger_status_tick;
+static uint8_t g_last_rfid_uid[4];
+static bool g_finger_present;
+static char g_password_input[PASSWORD_MAX_LEN + 1U];
+static uint8_t g_password_len;
+static char g_status_line1[21] = "System booting";
+static char g_status_line2[21] = "Please wait";
+static char g_last_status_line1[21];
+static char g_last_status_line2[21];
+static char g_last_pwd_line[21];
+static char g_last_state_line[21];
+
+static const char g_open_password[] = "123456";
+static const uint8_t g_authorized_cards[][4] = {
+    {0xFB, 0x29, 0x0B, 0x0A},
+    {0x39, 0x57, 0xEE, 0x5C},
+};
+
+static void SmartLock_SetBuzzer(bool on)
+{
+    HAL_GPIO_WritePin(BEEP_GPIO_Port, BEEP_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void SmartLock_SetStatus(const char *line1, const char *line2)
+{
+    snprintf(g_status_line1, sizeof(g_status_line1), "%-20.20s", line1);
+    snprintf(g_status_line2, sizeof(g_status_line2), "%-20.20s", line2);
+}
+
+static void SmartLock_UpdateIndicators(void)
+{
+    HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, g_lock_state == LOCKED_STATE ? GPIO_PIN_RESET : GPIO_PIN_SET);
+    HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, g_lock_state == UNLOCKED_STATE ? GPIO_PIN_RESET : GPIO_PIN_SET);
+}
+
+static void SmartLock_Beep(uint32_t duration_ms)
+{
+    SmartLock_SetBuzzer(true);
+    g_beep_deadline = g_ms_tick + duration_ms;
+}
+
+static void SmartLock_Lock(void)
+{
+    g_lock_state = LOCKED_STATE;
+    g_unlock_deadline = 0U;
+    SmartLock_UpdateIndicators();
+}
+
+static void SmartLock_Unlock(const char *reason)
+{
+    g_lock_state = UNLOCKED_STATE;
+    g_unlock_deadline = g_ms_tick + UNLOCK_HOLD_MS;
+    SmartLock_UpdateIndicators();
+    SmartLock_Beep(BEEP_SHORT_MS);
+    SmartLock_SetStatus("Door unlocked", reason);
+}
+
+static void SmartLock_Deny(const char *reason)
+{
+    SmartLock_Lock();
+    SmartLock_Beep(BEEP_SHORT_MS);
+    SmartLock_SetStatus("Access denied", reason);
+}
+
+static void SmartLock_DrawLine(uint8_t page, const char *text, char *last_text)
+{
+    if (strncmp(last_text, text, 20) != 0)
+    {
+        OLED_ShowStr(0, page, (unsigned char *)text, 1);
+        strncpy(last_text, text, 20);
+        last_text[20] = '\0';
+    }
+}
+
+static void SmartLock_RefreshDisplay(void)
+{
+    char pwd_line[21];
+    char mask[PASSWORD_MAX_LEN + 1U];
+    char state_line[21];
+
+    memset(mask, '*', g_password_len);
+    mask[g_password_len] = '\0';
+    snprintf(pwd_line, sizeof(pwd_line), "PWD:%-16.16s", mask);
+    snprintf(state_line, sizeof(state_line), "%-20.20s", g_lock_state == LOCKED_STATE ? "State: LOCKED" : "State: OPEN");
+
+    SmartLock_DrawLine(2, g_status_line1, g_last_status_line1);
+    SmartLock_DrawLine(3, g_status_line2, g_last_status_line2);
+    SmartLock_DrawLine(5, pwd_line, g_last_pwd_line);
+    SmartLock_DrawLine(7, state_line, g_last_state_line);
+}
+
+static bool SmartLock_IsAuthorizedCard(const uint8_t uid[4])
+{
+    for (uint32_t i = 0U; i < (sizeof(g_authorized_cards) / sizeof(g_authorized_cards[0])); ++i)
+    {
+        if (memcmp(uid, g_authorized_cards[i], 4) == 0)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool SmartLock_IsFingerPresent(void)
+{
+    return HAL_GPIO_ReadPin(AS608_TOUCH_GPIO_Port, AS608_TOUCH_Pin) == FINGER_TOUCH_ACTIVE_LEVEL;
+}
+
+static void SmartLock_HandlePasswordKey(uint8_t key)
+{
+    if ((key >= 1U) && (key <= 9U))
+    {
+        if (g_password_len < PASSWORD_MAX_LEN)
+        {
+            g_password_input[g_password_len++] = (char)('0' + key);
+            g_password_input[g_password_len] = '\0';
+            g_last_key_tick = g_ms_tick;
+            SmartLock_SetStatus("Password input", "Press # to confirm");
+        }
+        return;
+    }
+
+    if (key == 11U)
+    {
+        if (g_password_len < PASSWORD_MAX_LEN)
+        {
+            g_password_input[g_password_len++] = '0';
+            g_password_input[g_password_len] = '\0';
+            g_last_key_tick = g_ms_tick;
+            SmartLock_SetStatus("Password input", "Press # to confirm");
+        }
+        return;
+    }
+
+    if (key == 10U)
+    {
+        g_last_key_tick = g_ms_tick;
+        g_password_len = 0U;
+        g_password_input[0] = '\0';
+        SmartLock_SetStatus("Password cleared", "Re-enter password");
+        return;
+    }
+
+    if (key == 12U)
+    {
+        g_last_key_tick = g_ms_tick;
+        if (strcmp(g_password_input, g_open_password) == 0)
+        {
+            SmartLock_Unlock("By password");
+        }
+        else
+        {
+            SmartLock_Deny("Wrong password");
+        }
+
+        g_password_len = 0U;
+        g_password_input[0] = '\0';
+    }
+}
+
+static void SmartLock_HandleKeys(void)
+{
+    if (Key_Data != 0U)
+    {
+        uint8_t key = Key_Data;
+        Key_Data = 0U;
+        SmartLock_HandlePasswordKey(key);
+    }
+}
+
+static void SmartLock_PollRfid(void)
+{
+    uint8_t uid[4];
+
+    if (g_ms_tick < g_next_rfid_poll)
+    {
+        return;
+    }
+    g_next_rfid_poll = g_ms_tick + RFID_POLL_MS;
+
+    if (!RC522_ReadCardUid(uid))
+    {
+        return;
+    }
+
+    if ((memcmp(uid, g_last_rfid_uid, sizeof(uid)) == 0) && ((g_ms_tick - g_last_rfid_ok_tick) < 1000UL))
+    {
+        return;
+    }
+
+    memcpy(g_last_rfid_uid, uid, sizeof(uid));
+    g_last_rfid_ok_tick = g_ms_tick;
+
+    if (SmartLock_IsAuthorizedCard(uid))
+    {
+        SmartLock_Unlock("By RFID card");
+    }
+    else
+    {
+        SmartLock_Deny("Unknown RFID card");
+    }
+}
+
+static void SmartLock_PollFingerprint(void)
+{
+    AS608MatchResult result;
+    AS608SearchStatus status;
+    bool finger_present;
+
+    if (g_ms_tick < g_next_finger_poll)
+    {
+        return;
+    }
+    g_next_finger_poll = g_ms_tick + FINGER_POLL_MS;
+
+    if (!AS608_IsReady())
+    {
+        return;
+    }
+
+    finger_present = SmartLock_IsFingerPresent();
+    if (!finger_present)
+    {
+        g_finger_present = false;
+        return;
+    }
+
+    if (g_finger_present)
+    {
+        return;
+    }
+
+    /* Avoid blocking password entry with UART fingerprint transactions. */
+    if ((g_password_len != 0U) || ((g_ms_tick - g_last_key_tick) < 1500UL))
+    {
+        return;
+    }
+
+    g_finger_present = true;
+    status = AS608_SearchDetailed(&result);
+    if (status == AS608_SEARCH_OK)
+    {
+        if (result.match_score >= FINGER_SCORE_THRESHOLD)
+        {
+            SmartLock_Unlock("By fingerprint");
+        }
+        else
+        {
+            SmartLock_Deny("Fingerprint weak");
+        }
+        g_last_finger_status_tick = g_ms_tick;
+    }
+    else if (status == AS608_SEARCH_NOT_FOUND)
+    {
+        if ((g_ms_tick - g_last_finger_status_tick) >= FINGER_STATUS_HOLD_MS)
+        {
+            SmartLock_Deny("Fingerprint miss");
+            g_last_finger_status_tick = g_ms_tick;
+        }
+    }
+    else if (status == AS608_SEARCH_IMAGE_FAIL)
+    {
+        if ((g_ms_tick - g_last_finger_status_tick) >= FINGER_STATUS_HOLD_MS)
+        {
+            SmartLock_SetStatus("Finger detected", "Image quality low");
+            g_last_finger_status_tick = g_ms_tick;
+        }
+    }
+    else if (status == AS608_SEARCH_FEATURE_FAIL)
+    {
+        if ((g_ms_tick - g_last_finger_status_tick) >= FINGER_STATUS_HOLD_MS)
+        {
+            SmartLock_SetStatus("Finger detected", "Try again");
+            g_last_finger_status_tick = g_ms_tick;
+        }
+    }
+    else if (status == AS608_SEARCH_COMM_FAIL)
+    {
+        if ((g_ms_tick - g_last_finger_status_tick) >= FINGER_STATUS_HOLD_MS)
+        {
+            SmartLock_SetStatus("Fingerprint error", "Check module");
+            g_last_finger_status_tick = g_ms_tick;
+        }
+    }
+}
+
+void SmartLock_Init(void)
+{
+    char init_line[21];
+
+    HAL_GPIO_WritePin(BEEP_GPIO_Port, BEEP_Pin, GPIO_PIN_RESET);
+    OLED_INITSHOW();
+    OLED_CLS();
+    OLED_ShowStr(0, 0, (unsigned char *)"Smart Door Lock", 1);
+    RC522_Init();
+    AS608_Init();
+    SmartLock_Lock();
+    g_finger_present = SmartLock_IsFingerPresent();
+    snprintf(init_line, sizeof(init_line), "Finger DB:%u", AS608_GetValidTemplateCount());
+    SmartLock_SetStatus("Ready", init_line);
+    SmartLock_RefreshDisplay();
+}
+
+void SmartLock_Task(void)
+{
+    SmartLock_HandleKeys();
+    SmartLock_PollRfid();
+    SmartLock_PollFingerprint();
+
+    if ((g_lock_state == UNLOCKED_STATE) && (g_unlock_deadline != 0U) && (g_ms_tick >= g_unlock_deadline))
+    {
+        SmartLock_Lock();
+        SmartLock_SetStatus("Door locked", "Waiting access");
+    }
+
+    SmartLock_RefreshDisplay();
+}
+
+void SmartLock_Tick1ms(void)
+{
+    ++g_ms_tick;
+
+    if ((g_beep_deadline != 0U) && (g_ms_tick >= g_beep_deadline))
+    {
+        SmartLock_SetBuzzer(false);
+        g_beep_deadline = 0U;
+    }
+}

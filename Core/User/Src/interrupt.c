@@ -1,4 +1,5 @@
 #include "interrupt.h"
+#include "smart_lock.h"
 
 uint16_t cnt_20ms = 0;
 uint8_t f_20ms = 0;
@@ -11,6 +12,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if(htim->Instance == TIM2)
   {		
+		SmartLock_Tick1ms();
 		FMQ_CONTROL();
 		if(++cnt_400ms == 400)
 		{
@@ -33,7 +35,6 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
  void FMQ_CONTROL(void)
 {
-	HAL_GPIO_WritePin(GPIOB ,GPIO_PIN_0, GPIO_PIN_RESET);
 }
 
 

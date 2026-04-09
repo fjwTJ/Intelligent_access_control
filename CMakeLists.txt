@@ -45,10 +45,13 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
+    Core/User/Src/as608.c
     Core/User/Src/interrupt.c
     Core/User/Src/oled.c
     Core/User/Src/oled_use.c
     Core/User/Src/key.c
+    Core/User/Src/rc522.c
+    Core/User/Src/smart_lock.c
 )
 
 # Add include paths

@@ -75,6 +75,7 @@ int main(void)
   /* MCU Configuration--------------------------------------------------------*/
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+
   HAL_Init();
 
   /* USER CODE BEGIN Init */
@@ -95,11 +96,8 @@ int main(void)
   MX_USART1_UART_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-  HAL_GPIO_WritePin(GPIOB ,GPIO_PIN_0, GPIO_PIN_RESET);
   HAL_TIM_Base_Start_IT(&htim2);
-
-  OLED_INITSHOW();
-  OLED_CLS();
+  SmartLock_Init();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -109,6 +107,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    SmartLock_Task();
   }
   /* USER CODE END 3 */
 }
@@ -153,6 +152,10 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  AS608_RxCpltCallback(huart);
+}
 
 /* USER CODE END 4 */
 
