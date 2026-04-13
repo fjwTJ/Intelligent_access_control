@@ -51,9 +51,9 @@ static char g_last_pwd_line[21];
 static char g_last_state_line[21];
 
 static const char g_open_password[] = "123456";
-static const uint8_t g_authorized_cards[][4] = {
-    {0xFB, 0x29, 0x0B, 0x0A},
-    {0x39, 0x57, 0xEE, 0x5C},
+static const uint8_t g_default_authorized_cards[][4] = {
+    {0x14, 0xAD, 0x12, 0x06},
+    {0xDA, 0xB3, 0x0A, 0x07},
 };
 
 static void SmartLock_SetBuzzer(bool on)
@@ -77,6 +77,11 @@ static void SmartLock_Beep(uint32_t duration_ms)
 {
     SmartLock_SetBuzzer(true);
     g_beep_deadline = g_ms_tick + duration_ms;
+}
+
+static void SmartLock_FormatUid(const uint8_t uid[4], char *buffer, size_t buffer_size)
+{
+    snprintf(buffer, buffer_size, "%02X-%02X-%02X-%02X", uid[0], uid[1], uid[2], uid[3]);
 }
 
 static void SmartLock_Lock(void)
@@ -397,6 +402,7 @@ static void SmartLock_HandleKeys(void)
 static void SmartLock_PollRfid(void)
 {
     uint8_t uid[4];
+    char uid_text[21];
 
     if (g_ms_tick < g_next_rfid_poll)
     {
@@ -416,14 +422,21 @@ static void SmartLock_PollRfid(void)
 
     memcpy(g_last_rfid_uid, uid, sizeof(uid));
     g_last_rfid_ok_tick = g_ms_tick;
+    SmartLock_FormatUid(uid, uid_text, sizeof(uid_text));
 
     if (SmartLock_IsAuthorizedCard(uid))
     {
-        SmartLock_Unlock("By RFID card");
+        g_lock_state = UNLOCKED_STATE;
+        g_unlock_deadline = g_ms_tick + UNLOCK_HOLD_MS;
+        SmartLock_UpdateIndicators();
+        SmartLock_Beep(BEEP_SHORT_MS);
+        SmartLock_SetStatus("RFID accepted", uid_text);
     }
     else
     {
-        SmartLock_Deny("Unknown RFID card");
+        SmartLock_Lock();
+        SmartLock_Beep(BEEP_SHORT_MS);
+        SmartLock_SetStatus("RFID denied", uid_text);
     }
 }
 
