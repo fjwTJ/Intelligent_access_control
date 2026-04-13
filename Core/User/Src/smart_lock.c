@@ -19,6 +19,7 @@
 #define FINGER_STATUS_HOLD_MS 1500UL
 #define FINGER_TOUCH_ACTIVE_LEVEL GPIO_PIN_SET
 #define ENROLL_TIMEOUT_MS 10000UL
+#define STAR_LONG_PRESS_MS 1500UL
 
 typedef enum
 {
@@ -35,9 +36,11 @@ static uint32_t g_next_finger_poll;
 static uint32_t g_last_key_tick;
 static uint32_t g_last_rfid_ok_tick;
 static uint32_t g_last_finger_status_tick;
+static uint32_t g_star_press_tick;
 static uint8_t g_last_rfid_uid[4];
 static bool g_finger_present;
 static bool g_enroll_mode;
+static bool g_star_long_handled;
 static char g_password_input[PASSWORD_MAX_LEN + 1U];
 static uint8_t g_password_len;
 static char g_status_line1[21] = "System booting";
@@ -145,6 +148,8 @@ static bool SmartLock_IsFingerPresent(void)
 }
 
 static void SmartLock_EnterEnrollMode(void);
+static void SmartLock_HandleLongPress(void);
+static void SmartLock_DeleteLastFingerprint(void);
 static void SmartLock_HandlePasswordKey(uint8_t key);
 
 static bool SmartLock_WaitFingerState(bool present, uint32_t timeout_ms)
@@ -167,6 +172,65 @@ static void SmartLock_ShowEnrollStatus(const char *line1, const char *line2)
 {
     SmartLock_SetStatus(line1, line2);
     SmartLock_RefreshDisplay();
+}
+
+static void SmartLock_DeleteLastFingerprint(void)
+{
+    uint16_t count;
+    uint16_t page_id;
+    AS608DeleteStatus delete_status;
+    char line2[21];
+
+    if (g_enroll_mode || (g_lock_state != UNLOCKED_STATE) || (g_password_len != 0U))
+    {
+        return;
+    }
+
+    count = AS608_GetValidTemplateCount();
+    if (count == 0U)
+    {
+        SmartLock_SetStatus("Delete finger", "Database empty");
+        return;
+    }
+
+    page_id = (uint16_t)(count - 1U);
+    delete_status = AS608_DeleteModel(page_id);
+    if (delete_status == AS608_DELETE_OK)
+    {
+        snprintf(line2, sizeof(line2), "Deleted ID:%u", page_id);
+        SmartLock_Beep(200UL);
+        SmartLock_SetStatus("Delete success", line2);
+        g_unlock_deadline = g_ms_tick + UNLOCK_HOLD_MS;
+    }
+    else
+    {
+        SmartLock_SetStatus("Delete failed", delete_status == AS608_DELETE_FAIL ? "Module rejected" : "Sensor comm fail");
+    }
+}
+
+static void SmartLock_HandleLongPress(void)
+{
+    uint8_t raw_key = GetKey();
+
+    if (raw_key == 10U)
+    {
+        if (g_star_press_tick == 0U)
+        {
+            g_star_press_tick = g_ms_tick;
+            g_star_long_handled = false;
+        }
+        else if (!g_star_long_handled && ((g_ms_tick - g_star_press_tick) >= STAR_LONG_PRESS_MS))
+        {
+            g_star_long_handled = true;
+            g_last_key_tick = g_ms_tick;
+            SmartLock_DeleteLastFingerprint();
+        }
+    }
+    else
+    {
+        g_star_press_tick = 0U;
+        g_star_long_handled = false;
+    }
 }
 
 static void SmartLock_HandlePasswordKey(uint8_t key)
@@ -316,10 +380,16 @@ static void SmartLock_EnterEnrollMode(void)
 
 static void SmartLock_HandleKeys(void)
 {
+    SmartLock_HandleLongPress();
+
     if (Key_Data != 0U)
     {
         uint8_t key = Key_Data;
         Key_Data = 0U;
+        if ((key == 10U) && g_star_long_handled)
+        {
+            return;
+        }
         SmartLock_HandlePasswordKey(key);
     }
 }

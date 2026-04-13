@@ -16,6 +16,7 @@
 #define AS608_CMD_SEARCH 0x04
 #define AS608_CMD_REG_MODEL 0x05
 #define AS608_CMD_STORE 0x06
+#define AS608_CMD_DELETE 0x0C
 #define AS608_CMD_TEMPLATE_COUNT 0x1D
 
 #define AS608_CONFIRM_OK 0x00
@@ -179,6 +180,13 @@ static bool AS608_StoreChar(uint8_t buffer_id, uint16_t page_id, uint8_t *confir
     return AS608_SendCommand(AS608_CMD_STORE, payload, sizeof(payload), confirm_code, NULL, NULL, 1000U);
 }
 
+static bool AS608_DeleteChar(uint16_t page_id, uint16_t count, uint8_t *confirm_code)
+{
+    uint8_t payload[4] = {(uint8_t)(page_id >> 8), (uint8_t)page_id, (uint8_t)(count >> 8), (uint8_t)count};
+
+    return AS608_SendCommand(AS608_CMD_DELETE, payload, sizeof(payload), confirm_code, NULL, NULL, 1000U);
+}
+
 void AS608_Init(void)
 {
     as608_ready = true;
@@ -339,6 +347,23 @@ AS608ModelStatus AS608_CreateModelAndStore(uint16_t page_id)
     }
 
     return confirm_code == AS608_CONFIRM_OK ? AS608_MODEL_OK : AS608_MODEL_STORE_FAIL;
+}
+
+AS608DeleteStatus AS608_DeleteModel(uint16_t page_id)
+{
+    uint8_t confirm_code = 0xFFU;
+
+    if (!as608_ready)
+    {
+        return AS608_DELETE_COMM_FAIL;
+    }
+
+    if (!AS608_DeleteChar(page_id, 1U, &confirm_code))
+    {
+        return AS608_DELETE_COMM_FAIL;
+    }
+
+    return confirm_code == AS608_CONFIRM_OK ? AS608_DELETE_OK : AS608_DELETE_FAIL;
 }
 
 bool AS608_IsReady(void)

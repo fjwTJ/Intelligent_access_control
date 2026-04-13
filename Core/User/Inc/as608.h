@@ -38,12 +38,20 @@ typedef enum
     AS608_MODEL_COMM_FAIL
 } AS608ModelStatus;
 
+typedef enum
+{
+    AS608_DELETE_OK = 0,
+    AS608_DELETE_FAIL,
+    AS608_DELETE_COMM_FAIL
+} AS608DeleteStatus;
+
 void AS608_Init(void);
 void AS608_RxCpltCallback(UART_HandleTypeDef *huart);
 bool AS608_SearchOnce(AS608MatchResult *result);
 AS608SearchStatus AS608_SearchDetailed(AS608MatchResult *result);
 AS608CaptureStatus AS608_CaptureFingerprint(uint8_t buffer_id);
 AS608ModelStatus AS608_CreateModelAndStore(uint16_t page_id);
+AS608DeleteStatus AS608_DeleteModel(uint16_t page_id);
 bool AS608_IsReady(void);
 uint16_t AS608_GetValidTemplateCount(void);
 
