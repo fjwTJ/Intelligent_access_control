@@ -10,9 +10,11 @@
 #include <stdio.h>
 #include <string.h>
 
-#define PASSWORD_MAX_LEN 6U
+#define PASSWORD_MAX_LEN 9U
 #define UNLOCK_HOLD_MS 5000UL
 #define BEEP_SHORT_MS 80UL
+#define BEEP_ALARM_MS 5000UL
+#define FAIL_ALARM_THRESHOLD 3U
 #define RFID_POLL_MS 200UL
 #define FINGER_POLL_MS 700UL
 #define FINGER_SCORE_THRESHOLD 80U
@@ -38,6 +40,7 @@ static uint32_t g_last_rfid_ok_tick;
 static uint32_t g_last_finger_status_tick;
 static uint32_t g_star_press_tick;
 static uint8_t g_last_rfid_uid[4];
+static uint8_t g_fail_count;
 static bool g_finger_present;
 static bool g_enroll_mode;
 static bool g_star_long_handled;
@@ -50,11 +53,13 @@ static char g_last_status_line2[21];
 static char g_last_pwd_line[21];
 static char g_last_state_line[21];
 
-static const char g_open_password[] = "123456";
-static const uint8_t g_default_authorized_cards[][4] = {
+static const char g_open_password[] = "123456789";
+static const uint8_t g_authorized_cards[][4] = {
     {0x14, 0xAD, 0x12, 0x06},
     {0xDA, 0xB3, 0x0A, 0x07},
 };
+
+static void SmartLock_Lock(void);
 
 static void SmartLock_SetBuzzer(bool on)
 {
@@ -79,6 +84,29 @@ static void SmartLock_Beep(uint32_t duration_ms)
     g_beep_deadline = g_ms_tick + duration_ms;
 }
 
+static void SmartLock_ResetFailCount(void)
+{
+    g_fail_count = 0U;
+}
+
+static void SmartLock_RegisterFailure(const char *reason)
+{
+    ++g_fail_count;
+    SmartLock_Lock();
+
+    if (g_fail_count >= FAIL_ALARM_THRESHOLD)
+    {
+        SmartLock_Beep(BEEP_ALARM_MS);
+        SmartLock_SetStatus("Alarm triggered", reason);
+        g_fail_count = 0U;
+    }
+    else
+    {
+        SmartLock_Beep(BEEP_SHORT_MS);
+        SmartLock_SetStatus("Access denied", reason);
+    }
+}
+
 static void SmartLock_FormatUid(const uint8_t uid[4], char *buffer, size_t buffer_size)
 {
     snprintf(buffer, buffer_size, "%02X-%02X-%02X-%02X", uid[0], uid[1], uid[2], uid[3]);
@@ -93,6 +121,7 @@ static void SmartLock_Lock(void)
 
 static void SmartLock_Unlock(const char *reason)
 {
+    SmartLock_ResetFailCount();
     g_lock_state = UNLOCKED_STATE;
     g_unlock_deadline = g_ms_tick + UNLOCK_HOLD_MS;
     SmartLock_UpdateIndicators();
@@ -102,9 +131,7 @@ static void SmartLock_Unlock(const char *reason)
 
 static void SmartLock_Deny(const char *reason)
 {
-    SmartLock_Lock();
-    SmartLock_Beep(BEEP_SHORT_MS);
-    SmartLock_SetStatus("Access denied", reason);
+    SmartLock_RegisterFailure(reason);
 }
 
 static void SmartLock_DrawLine(uint8_t page, const char *text, char *last_text)
@@ -204,6 +231,7 @@ static void SmartLock_DeleteLastFingerprint(void)
     {
         snprintf(line2, sizeof(line2), "Deleted ID:%u", page_id);
         SmartLock_Beep(200UL);
+        SmartLock_ResetFailCount();
         SmartLock_SetStatus("Delete success", line2);
         g_unlock_deadline = g_ms_tick + UNLOCK_HOLD_MS;
     }
@@ -368,6 +396,7 @@ static void SmartLock_EnterEnrollMode(void)
     {
         snprintf(line2, sizeof(line2), "Saved ID:%u", page_id);
         SmartLock_Beep(200UL);
+        SmartLock_ResetFailCount();
         SmartLock_ShowEnrollStatus("Enroll success", line2);
     }
     else
@@ -426,6 +455,7 @@ static void SmartLock_PollRfid(void)
 
     if (SmartLock_IsAuthorizedCard(uid))
     {
+        SmartLock_ResetFailCount();
         g_lock_state = UNLOCKED_STATE;
         g_unlock_deadline = g_ms_tick + UNLOCK_HOLD_MS;
         SmartLock_UpdateIndicators();
